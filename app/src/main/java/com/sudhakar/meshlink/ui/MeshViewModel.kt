@@ -2,6 +2,10 @@ package com.sudhakar.meshlink.ui
 
 import android.app.Application
 import androidx.lifecycle.AndroidViewModel
+import androidx.lifecycle.viewModelScope
+import com.sudhakar.meshlink.data.ChatMessageEntity
+import com.sudhakar.meshlink.data.MeshDatabase
+import com.sudhakar.meshlink.data.MeshRepository
 import com.sudhakar.meshlink.nearby.DiscoveryStatus
 import com.sudhakar.meshlink.nearby.NearbyConnectionsManager
 import com.sudhakar.meshlink.nearby.RadioStateMonitor
@@ -9,26 +13,57 @@ import com.sudhakar.meshlink.nearby.RadioStatus
 import com.sudhakar.meshlink.nearby.RoutingEvent
 import com.sudhakar.meshlink.permissions.MeshPermissions
 import com.sudhakar.meshlink.permissions.PermissionItemStatus
+import com.sudhakar.meshlink.routing.MeshRouter
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.launch
 
 /**
- * Coordinates runtime permissions, radio state monitoring, and [NearbyConnectionsManager]
- * across configuration changes.
+ * Coordinates permissions, radio monitoring, [NearbyConnectionsManager], [MeshRouter],
+ * and Room-backed [MeshRepository] across configuration changes.
  */
-class MeshLinkViewModel(application: Application) : AndroidViewModel(application) {
+class MeshViewModel(application: Application) : AndroidViewModel(application) {
 
     private val nearbyManager = NearbyConnectionsManager(application)
     private val radioMonitor = RadioStateMonitor(application)
+    private val repository = MeshRepository(
+        MeshDatabase.getInstance(application).chatMessageDao()
+    )
+
+    private val meshRouter = MeshRouter(
+        localAliasProvider = nearbyManager::getLocalAlias,
+        connectedPeerIdsProvider = { nearbyManager.connectedPeers.value.keys },
+        sendBytes = nearbyManager::sendBytes,
+        onMessageDelivered = { packet ->
+            viewModelScope.launch(Dispatchers.IO) {
+                repository.savePacket(packet, isMine = false)
+            }
+        },
+        onRoutingLog = nearbyManager::logExternalEvent
+    )
 
     val connectedPeers: StateFlow<Map<String, String>> = nearbyManager.connectedPeers
     val discoveryStatus: StateFlow<DiscoveryStatus> = nearbyManager.discoveryStatus
     val routingEvents: StateFlow<List<RoutingEvent>> = nearbyManager.routingEvents
     val radioStatus: StateFlow<RadioStatus> = radioMonitor.radioStatus
 
+    val messages: StateFlow<List<ChatMessageEntity>> = repository.observeAllMessages()
+        .stateIn(
+            scope = viewModelScope,
+            started = SharingStarted.WhileSubscribed(5_000L),
+            initialValue = emptyList()
+        )
+
     private val _aliasInput = MutableStateFlow(nearbyManager.getLocalAlias())
     val aliasInput: StateFlow<String> = _aliasInput.asStateFlow()
+
+    private val _messageInput = MutableStateFlow("")
+    val messageInput: StateFlow<String> = _messageInput.asStateFlow()
 
     private val _permissionStatuses = MutableStateFlow(
         MeshPermissions.getPermissionStatuses(application)
@@ -40,14 +75,47 @@ class MeshLinkViewModel(application: Application) : AndroidViewModel(application
     val hasRequestedPermissionsOnce: StateFlow<Boolean> =
         _hasRequestedPermissionsOnce.asStateFlow()
 
+    private val preloadSeenIdsJob: Job
+
     init {
+        nearbyManager.attachMeshRouter(meshRouter)
         radioMonitor.start()
+        preloadSeenIdsJob = viewModelScope.launch(Dispatchers.IO) {
+            val storedIds = repository.getAllMessageIds()
+            meshRouter.preloadSeenIds(storedIds)
+            if (storedIds.isNotEmpty()) {
+                nearbyManager.logExternalEvent(
+                    "DB",
+                    "Preloaded ${storedIds.size} seen message IDs from Room"
+                )
+            }
+        }
     }
 
     fun onAliasChanged(value: String) {
         val trimmedToLimit = value.take(24)
         _aliasInput.value = trimmedToLimit
         nearbyManager.setLocalAlias(trimmedToLimit)
+    }
+
+    fun onMessageInputChanged(value: String) {
+        _messageInput.value = value
+    }
+
+    fun sendMessage() {
+        val draft = _messageInput.value
+        val packet = meshRouter.createAndSendMessage(draft) ?: return
+        _messageInput.value = ""
+        viewModelScope.launch(Dispatchers.IO) {
+            repository.savePacket(packet, isMine = true)
+        }
+    }
+
+    fun clearMessages() {
+        viewModelScope.launch(Dispatchers.IO) {
+            repository.clearAll()
+            nearbyManager.logExternalEvent("DB", "Cleared saved messages from Room")
+        }
     }
 
     fun markPermissionsRequested() {
@@ -105,8 +173,18 @@ class MeshLinkViewModel(application: Application) : AndroidViewModel(application
             )
         }
 
-        nearbyManager.setLocalAlias(_aliasInput.value)
-        nearbyManager.startMesh()
+        if (preloadSeenIdsJob.isCompleted) {
+            nearbyManager.setLocalAlias(_aliasInput.value)
+            nearbyManager.startMesh()
+        } else {
+            viewModelScope.launch {
+                preloadSeenIdsJob.join()
+                if (discoveryStatus.value == DiscoveryStatus.IDLE) {
+                    nearbyManager.setLocalAlias(_aliasInput.value)
+                    nearbyManager.startMesh()
+                }
+            }
+        }
     }
 
     fun clearEventLog() {

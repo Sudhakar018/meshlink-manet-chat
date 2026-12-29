@@ -1,12 +1,15 @@
 package com.sudhakar.meshlink.ui
 
 import android.Manifest
+import android.app.Activity
 import android.bluetooth.BluetoothAdapter
 import android.content.Context
+import android.content.ContextWrapper
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.Build
 import android.provider.Settings
+import android.view.WindowManager
 import androidx.core.content.ContextCompat
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -29,8 +32,12 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
@@ -49,6 +56,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.ui.Alignment
@@ -59,6 +67,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.unit.dp
@@ -68,12 +77,16 @@ import androidx.lifecycle.compose.LifecycleEventEffect
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.sudhakar.meshlink.R
+import com.sudhakar.meshlink.data.ChatMessageEntity
 import com.sudhakar.meshlink.nearby.DiscoveryStatus
 import com.sudhakar.meshlink.nearby.RadioStatus
 import com.sudhakar.meshlink.nearby.RoutingEvent
 import com.sudhakar.meshlink.permissions.MeshPermissions
 import com.sudhakar.meshlink.permissions.PermissionItemStatus
 import com.sudhakar.meshlink.ui.theme.MeshLinkTheme
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 
 private val StatusGreen = Color(0xFF1B873F)
 private val StatusGreenContainer = Color(0xFFD9F3E0)
@@ -85,10 +98,12 @@ private val LogText = Color(0xFFDCE3EC)
 
 @Composable
 fun MeshPeersRoute(
-    viewModel: MeshLinkViewModel = viewModel()
+    viewModel: MeshViewModel = viewModel()
 ) {
     val context = LocalContext.current
     val aliasInput by viewModel.aliasInput.collectAsStateWithLifecycle()
+    val messageInput by viewModel.messageInput.collectAsStateWithLifecycle()
+    val messages by viewModel.messages.collectAsStateWithLifecycle()
     val connectedPeers by viewModel.connectedPeers.collectAsStateWithLifecycle()
     val discoveryStatus by viewModel.discoveryStatus.collectAsStateWithLifecycle()
     val routingEvents by viewModel.routingEvents.collectAsStateWithLifecycle()
@@ -115,6 +130,20 @@ fun MeshPeersRoute(
         }
     }
 
+    // Keep the screen awake while Active so OEM power savers do not drop Nearby sockets.
+    val isMeshActive = discoveryStatus == DiscoveryStatus.ACTIVE
+    DisposableEffect(context, isMeshActive) {
+        val window = context.findActivity()?.window
+        if (isMeshActive) {
+            window?.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        } else {
+            window?.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        }
+        onDispose {
+            window?.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        }
+    }
+
     // Re-check permissions and radio states when returning from Settings or quick tiles.
     LifecycleEventEffect(Lifecycle.Event.ON_RESUME) {
         viewModel.refreshPermissions()
@@ -123,6 +152,8 @@ fun MeshPeersRoute(
 
     MeshPeersScreen(
         alias = aliasInput,
+        messageInput = messageInput,
+        messages = messages,
         connectedPeers = connectedPeers,
         discoveryStatus = discoveryStatus,
         routingEvents = routingEvents,
@@ -130,6 +161,9 @@ fun MeshPeersRoute(
         permissionStatuses = permissionStatuses,
         allPermissionsGranted = allPermissionsGranted,
         onAliasChange = viewModel::onAliasChanged,
+        onMessageInputChange = viewModel::onMessageInputChanged,
+        onSendMessage = viewModel::sendMessage,
+        onClearMessages = viewModel::clearMessages,
         onToggleMesh = viewModel::toggleMesh,
         onClearLogs = viewModel::clearEventLog,
         onRequestPermissions = {
@@ -151,6 +185,8 @@ fun MeshPeersRoute(
 @Composable
 fun MeshPeersScreen(
     alias: String,
+    messageInput: String,
+    messages: List<ChatMessageEntity>,
     connectedPeers: Map<String, String>,
     discoveryStatus: DiscoveryStatus,
     routingEvents: List<RoutingEvent>,
@@ -158,6 +194,9 @@ fun MeshPeersScreen(
     permissionStatuses: List<PermissionItemStatus>,
     allPermissionsGranted: Boolean,
     onAliasChange: (String) -> Unit,
+    onMessageInputChange: (String) -> Unit,
+    onSendMessage: () -> Unit,
+    onClearMessages: () -> Unit,
     onToggleMesh: () -> Unit,
     onClearLogs: () -> Unit,
     onRequestPermissions: () -> Unit,
@@ -203,6 +242,7 @@ fun MeshPeersScreen(
             modifier = Modifier
                 .fillMaxSize()
                 .padding(innerPadding)
+                .verticalScroll(rememberScrollState())
                 .padding(horizontal = 16.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
@@ -228,12 +268,21 @@ fun MeshPeersScreen(
                 onToggleMesh = onToggleMesh
             )
 
+            SavedMessagesCard(
+                messages = messages,
+                messageInput = messageInput,
+                onMessageInputChange = onMessageInputChange,
+                onSendMessage = onSendMessage,
+                onClearMessages = onClearMessages,
+                modifier = Modifier.fillMaxWidth()
+            )
+
             ConnectedPeersCard(
                 connectedPeers = connectedPeers,
                 isActive = isActive,
                 modifier = Modifier
                     .fillMaxWidth()
-                    .weight(0.45f)
+                    .height(160.dp)
             )
 
             LiveEventLogCard(
@@ -241,8 +290,8 @@ fun MeshPeersScreen(
                 onClearLogs = onClearLogs,
                 modifier = Modifier
                     .fillMaxWidth()
-                    .weight(0.55f)
-                    .padding(bottom = 12.dp)
+                    .height(210.dp)
+                    .padding(bottom = 16.dp)
             )
         }
     }
@@ -543,6 +592,176 @@ private fun MeshControlCard(
 }
 
 @Composable
+private fun SavedMessagesCard(
+    messages: List<ChatMessageEntity>,
+    messageInput: String,
+    onMessageInputChange: (String) -> Unit,
+    onSendMessage: () -> Unit,
+    onClearMessages: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val listState = rememberLazyListState()
+
+    LaunchedEffect(messages.size) {
+        if (messages.isNotEmpty()) {
+            listState.animateScrollToItem(messages.lastIndex)
+        }
+    }
+
+    Card(
+        modifier = modifier,
+        shape = RoundedCornerShape(16.dp),
+        colors = CardDefaults.cardColors(
+            containerColor = MaterialTheme.colorScheme.surfaceContainerLow
+        )
+    ) {
+        Column(modifier = Modifier.fillMaxWidth()) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(start = 14.dp, end = 6.dp, top = 4.dp, bottom = 2.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = "Saved Messages (${messages.size})",
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.Bold
+                )
+                TextButton(
+                    onClick = onClearMessages,
+                    enabled = messages.isNotEmpty()
+                ) {
+                    Text(
+                        text = "Clear",
+                        style = MaterialTheme.typography.labelMedium
+                    )
+                }
+            }
+            HorizontalDivider()
+
+            if (messages.isEmpty()) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(140.dp)
+                        .padding(16.dp),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text(
+                        text = "No messages yet. Send a test message to verify relaying and Room persistence.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+            } else {
+                LazyColumn(
+                    state = listState,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(160.dp),
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    items(messages, key = { it.messageId }) { message ->
+                        SavedMessageRow(message = message)
+                    }
+                }
+            }
+
+            HorizontalDivider()
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(12.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                OutlinedTextField(
+                    value = messageInput,
+                    onValueChange = onMessageInputChange,
+                    modifier = Modifier.weight(1f),
+                    placeholder = { Text("Type a mesh message…") },
+                    singleLine = true,
+                    keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
+                    keyboardActions = KeyboardActions(onSend = { onSendMessage() })
+                )
+                Button(
+                    onClick = onSendMessage,
+                    enabled = messageInput.isNotBlank(),
+                    shape = RoundedCornerShape(12.dp),
+                    modifier = Modifier.height(52.dp)
+                ) {
+                    Text("Send")
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun SavedMessageRow(message: ChatMessageEntity) {
+    val hops = message.hopPathList()
+    val relayLabel = when {
+        message.isMine -> "Sent"
+        message.hopCount <= 1 -> "Direct"
+        else -> {
+            val relays = hops.drop(1).joinToString(", ")
+            if (relays.isNotEmpty()) "${message.hopCount} hops via $relays" else "${message.hopCount} hops"
+        }
+    }
+    val containerColor = if (message.isMine) {
+        MaterialTheme.colorScheme.primaryContainer
+    } else {
+        MaterialTheme.colorScheme.surface
+    }
+    val contentColor = if (message.isMine) {
+        MaterialTheme.colorScheme.onPrimaryContainer
+    } else {
+        MaterialTheme.colorScheme.onSurface
+    }
+    val timeText = SimpleDateFormat("HH:mm:ss", Locale.getDefault()).format(Date(message.timestamp))
+
+    Surface(
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(12.dp),
+        color = containerColor,
+        tonalElevation = if (message.isMine) 0.dp else 1.dp
+    ) {
+        Column(
+            modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+            verticalArrangement = Arrangement.spacedBy(2.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = if (message.isMine) "${message.senderName} (You)" else message.senderName,
+                    style = MaterialTheme.typography.labelMedium,
+                    fontWeight = FontWeight.Bold,
+                    color = contentColor,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f)
+                )
+                Text(
+                    text = "$relayLabel • $timeText",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = contentColor.copy(alpha = 0.75f)
+                )
+            }
+            Text(
+                text = message.text,
+                style = MaterialTheme.typography.bodyMedium,
+                color = contentColor
+            )
+        }
+    }
+}
+
+@Composable
 private fun ConnectedPeersCard(
     connectedPeers: Map<String, String>,
     isActive: Boolean,
@@ -772,12 +991,18 @@ private fun LiveEventLogCard(
 }
 
 private fun tagColor(tag: String): Color = when (tag) {
-    "CONNECTED", "PERMISSIONS" -> Color(0xFF69DB7C)
-    "DISCOVERED", "ADVERTISING", "DISCOVERY", "MESH" -> Color(0xFF74C0FC)
+    "CONNECTED", "PERMISSIONS", "SENT" -> Color(0xFF69DB7C)
+    "DISCOVERED", "ADVERTISING", "DISCOVERY", "MESH", "FORWARDED", "DB" -> Color(0xFF74C0FC)
     "CONNECTING" -> Color(0xFFFFD43B)
-    "DISCONNECTED", "LOST", "STOPPED", "WARNING" -> Color(0xFFFFA94D)
+    "DISCONNECTED", "LOST", "STOPPED", "WARNING", "DROPPED" -> Color(0xFFFFA94D)
     "ERROR", "REJECTED", "PERMISSION_DENIED" -> Color(0xFFFF8787)
     else -> Color(0xFFDCE3EC)
+}
+
+private tailrec fun Context.findActivity(): Activity? = when (this) {
+    is Activity -> this
+    is ContextWrapper -> baseContext.findActivity()
+    else -> null
 }
 
 private fun openWifiSettings(context: Context) {
@@ -825,6 +1050,27 @@ private fun MeshPeersScreenActivePreview() {
     MeshLinkTheme {
         MeshPeersScreen(
             alias = "Node-Alpha",
+            messageInput = "",
+            messages = listOf(
+                ChatMessageEntity(
+                    messageId = "u1",
+                    senderName = "Node-Bravo",
+                    text = "Testing 2-hop offline relay!",
+                    timestamp = 1735260005000L,
+                    hopPathCsv = "Node-Bravo,Node-Relay",
+                    hopCount = 2,
+                    isMine = false
+                ),
+                ChatMessageEntity(
+                    messageId = "u2",
+                    senderName = "Node-Alpha",
+                    text = "Copy that!",
+                    timestamp = 1735260010000L,
+                    hopPathCsv = "Node-Alpha",
+                    hopCount = 1,
+                    isMine = true
+                )
+            ),
             connectedPeers = mapOf(
                 "EP01" to "Node-Bravo",
                 "EP02" to "Node-Charlie"
@@ -839,6 +1085,9 @@ private fun MeshPeersScreenActivePreview() {
             permissionStatuses = emptyList(),
             allPermissionsGranted = true,
             onAliasChange = {},
+            onMessageInputChange = {},
+            onSendMessage = {},
+            onClearMessages = {},
             onToggleMesh = {},
             onClearLogs = {},
             onRequestPermissions = {},
@@ -855,6 +1104,8 @@ private fun MeshPeersScreenWarningPreview() {
     MeshLinkTheme {
         MeshPeersScreen(
             alias = "Pixel 8",
+            messageInput = "",
+            messages = emptyList(),
             connectedPeers = emptyMap(),
             discoveryStatus = DiscoveryStatus.IDLE,
             routingEvents = emptyList(),
@@ -865,6 +1116,9 @@ private fun MeshPeersScreenWarningPreview() {
             ),
             allPermissionsGranted = false,
             onAliasChange = {},
+            onMessageInputChange = {},
+            onSendMessage = {},
+            onClearMessages = {},
             onToggleMesh = {},
             onClearLogs = {},
             onRequestPermissions = {},
