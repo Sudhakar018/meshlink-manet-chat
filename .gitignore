@@ -4,9 +4,10 @@
 *.ap_
 *.dex
 
-# Signing keystores (NEVER commit these!)
+# Signing keystores & credentials (NEVER commit these!)
 *.jks
 *.keystore
+keystore.properties
 
 # Gradle & IDE files
 .gradle/
