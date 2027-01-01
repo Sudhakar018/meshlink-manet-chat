@@ -1,6 +1,8 @@
 package com.sudhakar.meshlink.ui
 
 import android.app.Application
+import android.content.Context
+import androidx.core.content.edit
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.sudhakar.meshlink.data.ChatMessageEntity
@@ -59,8 +61,14 @@ class MeshViewModel(application: Application) : AndroidViewModel(application) {
             initialValue = emptyList()
         )
 
-    private val _aliasInput = MutableStateFlow(nearbyManager.getLocalAlias())
+    private val prefs = application.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+    private val initialAlias: String = resolveInitialAlias()
+
+    private val _aliasInput = MutableStateFlow(initialAlias)
     val aliasInput: StateFlow<String> = _aliasInput.asStateFlow()
+
+    private val _savedAlias = MutableStateFlow(initialAlias)
+    val savedAlias: StateFlow<String> = _savedAlias.asStateFlow()
 
     private val _messageInput = MutableStateFlow("")
     val messageInput: StateFlow<String> = _messageInput.asStateFlow()
@@ -78,6 +86,7 @@ class MeshViewModel(application: Application) : AndroidViewModel(application) {
     private val preloadSeenIdsJob: Job
 
     init {
+        nearbyManager.setLocalAlias(initialAlias)
         nearbyManager.attachMeshRouter(meshRouter)
         radioMonitor.start()
         preloadSeenIdsJob = viewModelScope.launch(Dispatchers.IO) {
@@ -93,9 +102,39 @@ class MeshViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun onAliasChanged(value: String) {
-        val trimmedToLimit = value.take(24)
-        _aliasInput.value = trimmedToLimit
-        nearbyManager.setLocalAlias(trimmedToLimit)
+        val bounded = value.take(MAX_ALIAS_LENGTH)
+        _aliasInput.value = bounded
+        val trimmed = bounded.trim()
+        if (trimmed.isNotEmpty()) {
+            prefs.edit { putString(KEY_LOCAL_ALIAS, trimmed) }
+            _savedAlias.value = trimmed
+            nearbyManager.setLocalAlias(trimmed)
+        }
+    }
+
+    fun saveAlias() {
+        if (discoveryStatus.value == DiscoveryStatus.ACTIVE) {
+            return
+        }
+        val cleaned = persistAlias(_aliasInput.value)
+        _aliasInput.value = cleaned
+        nearbyManager.logExternalEvent("ALIAS", "Saved local alias as \"$cleaned\"")
+    }
+
+    private fun resolveInitialAlias(): String {
+        val stored = prefs.getString(KEY_LOCAL_ALIAS, null)
+            ?.trim()
+            ?.take(MAX_ALIAS_LENGTH)
+        return if (!stored.isNullOrEmpty()) stored else NearbyConnectionsManager.defaultAlias()
+    }
+
+    private fun persistAlias(raw: String): String {
+        val cleaned = raw.trim().ifEmpty { NearbyConnectionsManager.defaultAlias() }
+            .take(MAX_ALIAS_LENGTH)
+        prefs.edit { putString(KEY_LOCAL_ALIAS, cleaned) }
+        _savedAlias.value = cleaned
+        nearbyManager.setLocalAlias(cleaned)
+        return cleaned
     }
 
     fun onMessageInputChanged(value: String) {
@@ -174,13 +213,13 @@ class MeshViewModel(application: Application) : AndroidViewModel(application) {
         }
 
         if (preloadSeenIdsJob.isCompleted) {
-            nearbyManager.setLocalAlias(_aliasInput.value)
+            _aliasInput.value = persistAlias(_aliasInput.value)
             nearbyManager.startMesh()
         } else {
             viewModelScope.launch {
                 preloadSeenIdsJob.join()
                 if (discoveryStatus.value == DiscoveryStatus.IDLE) {
-                    nearbyManager.setLocalAlias(_aliasInput.value)
+                    _aliasInput.value = persistAlias(_aliasInput.value)
                     nearbyManager.startMesh()
                 }
             }
@@ -195,5 +234,11 @@ class MeshViewModel(application: Application) : AndroidViewModel(application) {
         radioMonitor.stop()
         nearbyManager.release()
         super.onCleared()
+    }
+
+    companion object {
+        private const val PREFS_NAME = "meshlink_prefs"
+        private const val KEY_LOCAL_ALIAS = "local_alias"
+        private const val MAX_ALIAS_LENGTH = 24
     }
 }
